@@ -1,29 +1,62 @@
-from rest_framework import generics, permissions, status
+# users/views.py
+from rest_framework import generics, permissions, viewsets, status
 from rest_framework.response import Response
-from .serializers import RegisterSerializer, LoginSerializer, UserSerializer
 from django.contrib.auth import get_user_model
-from rest_framework.views import APIView
+from users.serializers import RegistrationSerializer, CustomTokenObtainPairSerializer, ProductSerializer
+from rest_framework_simplejwt.views import TokenObtainPairView
+from products.models import Product
+from users.permissions import IsModerator
+from confirmation.redis_service import save_confirmation_code, verify_and_delete_code
+from rest_framework.decorators import action
+import random
 
-CustomUser = get_user_model()
+User = get_user_model()
+
 
 class RegisterView(generics.CreateAPIView):
-    queryset = CustomUser.objects.all()
-    serializer_class = RegisterSerializer
-    permission_classes = [permissions.AllowAny]
+    serializer_class = RegistrationSerializer
+    permission_classes = (permissions.AllowAny,)
 
-class LoginView(APIView):
-    permission_classes = [permissions.AllowAny]
+
+class LoginView(TokenObtainPairView):
+    serializer_class = CustomTokenObtainPairSerializer
+
+
+class ProductViewSet(viewsets.ModelViewSet):
+    queryset = Product.objects.all().select_related("owner")
+    serializer_class = ProductSerializer
+    permission_classes = (IsModerator,)
+
+    def perform_create(self, serializer):
+        serializer.save(owner=self.request.user)
+
+
+# Confirmation endpoints (example)
+from rest_framework.views import APIView
+
+
+class RequestConfirmationCodeView(APIView):
+    permission_classes = (permissions.AllowAny,)
 
     def post(self, request):
-        serializer = LoginSerializer(data=request.data, context={"request": request})
-        serializer.is_valid(raise_exception=True)
-        user = serializer.validated_data["user"]
-        tokens = serializer.get_tokens(user)
-        return Response({"tokens": tokens}, status=status.HTTP_200_OK)
+        email = request.data.get("email")
+        if not email:
+            return Response({"detail": "email required"}, status=status.HTTP_400_BAD_REQUEST)
+        code = "%06d" % random.randint(0, 999999)
+        save_confirmation_code(email, code)
+        # В продакшене нужно отправить код по SMS/Email. Здесь просто возвращаем (для dev).
+        return Response({"email": email, "code_sent": True})
 
-class ProfileView(generics.RetrieveUpdateAPIView):
-    serializer_class = UserSerializer
-    permission_classes = [permissions.IsAuthenticated]
 
-    def get_object(self):
-        return self.request.user
+class VerifyConfirmationCodeView(APIView):
+    permission_classes = (permissions.AllowAny,)
+
+    def post(self, request):
+        email = request.data.get("email")
+        code = request.data.get("code")
+        if not email or not code:
+            return Response({"detail": "email and code required"}, status=status.HTTP_400_BAD_REQUEST)
+        ok = verify_and_delete_code(email, code)
+        if ok:
+            return Response({"verified": True})
+        return Response({"verified": False}, status=status.HTTP_400_BAD_REQUEST)
